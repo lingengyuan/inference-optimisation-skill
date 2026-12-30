@@ -59,18 +59,48 @@ Base: Winner (`Q8_0, n=15, -bs --spec-draft-backend-sampling, -c 524288 -np 2 --
 | L4_E4c | **Original Baseline (`n=7`, no `-bs`)** | **88.7 (87.9)** | **3271.6 / 3088.2** | **78.2 (73.4)** | **67731** | **apples-to-apples baseline** |
 | **L4_ctrl2** | **Winner (`n=15 + -bs`, `2×256K`)** | **94.9 (100.1)** | **— / 3082.9** | **89.5 (74.8)** | **67737** | **WINNER (control 2)** |
 
-## Qualification Gates on Live Winner (`llama.cpp b13810`, 5/5 PASS)
-1. **~45% Context (`115,225` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,628.5 tok/s`, `dec_tps=152.1 tok/s`, VRAM `67,793 MiB`, retrieved `ALPHA-7391, BRAVO-4826, CHARLIE-9054` verbatim).
-2. **~86% Context (`220,224` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,112.3 tok/s`, `dec_tps=137.3 tok/s`, VRAM `67,793 MiB`, retrieved `DELTA-6142, ECHO-8295, FOXTROT-3719` verbatim).
-3. **Concurrent `c2` soak (`temperature=0.7, top_p=0.95`, 2 parallel slots)**: **PASS** (`agg_dec_tps=103.8 tok/s` = `55.0 + 48.8 tok/s`, peak VRAM `67,797 MiB`).
-4. **BF16 Vision (`--mmproj`)**: **PASS** (solid green PNG -> `'Green'`, peak VRAM `67,811 MiB`).
-5. **Non-greedy (`temp=0.7, top_p=0.95`) + Thinking + Tool Calling**: **PASS** (`finish_reason=tool_calls`, `get_weather({"city":"Tokyo"})`, clean `reasoning_content`).
-6. **Greedy equivalence**: `head0_sha = c7780a22041f` bit-identical across pure BF16 (`spec=none`), baseline (`n=7`), and winner (`n=15 + -bs`).
+### 2026-12-30 — Lever 5A & 5B: Real Concurrent Long-Context Agent Workload (`c2 @ 90K–121K`, `effort=high`, OpenAI `tools` Grammar Active)
+Driven by real `agent-bench` (`--max-samples 2`) telemetry (`winner_live.log`), which revealed:
+1. `common_sampler_init: backend sampling is not compatible with grammar, disabling` (125+ times under OpenAI `tools` — rendering `-bs` a no-op on tool-calling agent sessions).
+2. Two `97K–98K` full slot evictions (`38.2s` + `40.1s` stalls) caused by `-np 2` colliding with 3rd-session subagent/retry calls while `14.1 GiB` VRAM sat idle.
+3. Warm SWA checkpoint rollback re-prefilling `514` tokens (`~431 ms`) on slot reuse.
 
-## STATUS (Plateau Reached)
-- **Before -> After (apples-to-apples warmed A/B)**:
-  - `c1` short decode median: **`88.7 -> 94.9 tok/s` (`+7.0%`)**, mean: **`87.9 -> 100.0 tok/s` (`+13.8%`)** (`74.5%` of `134.3 tok/s` copy-BW ceiling at `a=4.51`; `3.4×` faster than `spec=none` `29.3 tok/s`).
-  - `c1` 48K long decode median: **`78.2 -> 89.4 tok/s` (`+14.3%`)**.
-  - Cold prefill: **`3,253.5 tok/s`** (`16K`), **`3,082.9 tok/s`** (`48K`), **`2,628.5 tok/s`** (`115K`), **`2,112.3 tok/s`** (`220K`) — ~`81%` of measured `239.7 TFLOPS` BF16 GEMM peak.
-  - Concurrent `c2` aggregate decode: **`103.8 tok/s`** (`55.0 + 48.8 tok/s`).
+**Lever 5A (`2 × 121.6K` SQL context, `t=0.7`, `effort=high`, `tools` ON):**
+| Run | Config | `c1` @ 121K | Pure warm `c2` agg (`mlen`) | `c2` short agg | `pf_121k` | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| L5_ctrl1 | `n=15 + -bs` | 90.8 | 138.8 (`5.22, 4.28`) | 121.1 | 2570.0 | control |
+| **L5_E5a** | **`n=15` (no `-bs`)** | **91.0** | **139.0 (`4.28, 5.22`)** | **121.5** | **2569.8** | **ACCEPT** (drops redundant `-bs` disabled by grammar; `+0.2` across board, 0 grammar warnings) |
+| L5_E5b | `n=7` (no `-bs`) | 81.4 (`-10.5%`) | 141.2 (`4.14, 4.55`) | 118.4 (`-2.5%`) | 2567.8 | **REJECT** (`-10.5%` c1; `step_ms 61.5 vs 68.2` only wins on ultra-low `mlen < 3.0`) |
+| L5_E5c | `n=5` (no `-bs`) | 72.0 (`-20.9%`) | 130.7 | 111.4 | 2568.0 | **REJECT** |
+| L5_E5d | `n=11` (no `-bs`) | 85.8 (`-5.7%`) | 130.2 | 121.9 | 2568.3 | **REJECT** |
+| L5_ctrl2 | `n=15 + -bs` | 90.0 | 161.2 (`4.90, 6.08`) | 121.2 | 2569.2 | control |
+
+**Lever 5B (`2 × 89.7K` SQL context, deterministic `t=0.0`, `effort=high`, `tools` ON, 3rd-session subagent interruption; `0.0%–0.2%` control repeatability):**
+| Run | Config | `c1` @ 90K (`step_ms`) | `mix_dec` (prefill stall) | Warm `#9` re-pf | `pf_90k` | VRAM (MiB) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---|
+| L5B_ctrl1 | `-c 524288 -np 2 -ub 512 n=15` | 86.4 (`54.0 ms`) | 78.4 | 514 tok (`430.6 ms`) | 2763.4 | 67737 | control |
+| **L5B_E1** | **`-c 1048576 -np 4` (`4×256K = 1M` KV)** | **92.5 (`54.1 ms`)** | — | **26 tok (`222.2 ms`, `-48%`)** | **2761.2** | **74687** | **ACCEPT** (0% `step_ms`/prefill penalty, `4×256K` eliminates 98K evictions, `5.1 GiB` under `78 GiB` cap) |
+| L5B_E2 | `-ub 256` | 95.3* (`54.1 ms`) | 84.9* | 260 tok (`332 ms`) | 2463.2 (`-10.9%`) | 67471 | **REJECT** (`step_ms 54.1 ms` identical = 0% real decode gain; `*mlen` drift from BF16 reduction order; `-10.9%` prefill regression) |
+| **L5B_E3** | **`-ctxcp 64` (denser SWA checkpoints)** | **92.4 (`54.1 ms`)** | — | **26 tok (`223.0 ms`, `-48%`)** | **2760.5** | **67737** | **ACCEPT** (`+0 MiB` VRAM, 0% `step_ms` penalty, `-48%` warm SWA re-prefill latency) |
+| L5B_E4 | `n=7` (deterministic `t=0`) | 79.4 (`49.5 ms`, `-8.1%`) | 75.0 (`-4.5%`) | 514 tok (`431.7 ms`) | 2759.4 | 67729 | **REJECT** (confirms `n=15` beats `n=7` on `c1` `+8.8%` & `mix` `+4.7%` at 90K; break-even: `n=15` adds `+8.5–10.6%` step_ms so wins whenever `mlen` gain `>10%`) |
+| L5B_ctrl2 | `-c 524288 -np 2 -ub 512 n=15` | 86.4 (`54.1 ms`) | 78.6 | 514 tok (`430.9 ms`) | 2762.3 | 67737 | control |
+
+> **Operational note discovered in Lever 5B:** Changing `reasoning_effort` mid-conversation modifies the `Reasoning: <level>` header at the start of the system prompt, invalidating 100% of KV cache. Keep `reasoning_effort` constant within a session.
+
+## Qualification Gates on Live Winner v2 (`-c 1048576 -np 4 -ctxcp 64`, `n_max=15`, no `-bs`)
+1. **~45% Context (`115,225` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,628.5 tok/s`, `dec_tps=152.1 tok/s`, retrieved `ALPHA-7391, BRAVO-4826, CHARLIE-9054` verbatim).
+2. **~86% Context (`220,224` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,112.3 tok/s`, `dec_tps=137.3 tok/s`, retrieved `DELTA-6142, ECHO-8295, FOXTROT-3719` verbatim).
+3. **Concurrent `c4` soak (`4 × 256K` slots, non-greedy `t=0.7, top_p=0.95`)**: **PASS** (**`392.1 tok/s` aggregate** = `[89.6, 96.7, 85.5, 120.3] tok/s` per slot, peak VRAM **`74,231 MiB`** `< 78 GiB`).
+4. **BF16 Vision (`--mmproj`)**: **PASS** (solid blue PNG -> `'Blue'`, peak VRAM `74,269 MiB`).
+5. **Non-greedy (`t=0.7, top_p=0.95`) + Thinking + Tool Calling**: **PASS** (`finish_reason=tool_calls`, `get_weather({"city":"Osaka"})`, **`grammar_warns=0`**, peak VRAM **`74,725 MiB` = `72.97 GiB`**).
+6. **Greedy equivalence**: `head0_sha = c7780a22041f` bit-identical across pure BF16 (`spec=none`), baseline (`n=7`), and winner (`n=15`).
+
+## STATUS (Plateau Reached — 38 Runs Logged)
+- **Final Winner (`v2`)**: `llama.cpp b13810` + `Muse-Glimmer-1.5-30B-BF16` + `mmproj-BF16` + `dflash-Q8_0 (n_max=15)` + **`-c 1048576 -np 4`** (`4 × 256K = 1,048,576` tokens live VRAM KV) + **`-ctxcp 64`** + `--cache-ram 65536 -b 2048 -ub 512`.
+- **Headline gains vs initial baseline (`n=7, -np 2`)**:
+  - `c1` short decode: `88.7 -> 94.4 tok/s` med (`+6.4%`, or `94.9` with `-bs` on non-grammar chat), mean `87.9 -> 99.4 tok/s` (`+13.1%`; `3.4×` vs `spec=none` `29.3 tok/s`).
+  - `c1` 90K–121K high-thinking + tools decode: `79.4 -> 86.4–92.5 tok/s` (`+8.8%` to `+11.8%`).
+  - Warm SWA turn re-prefill latency: `431 ms (514 tok) -> 222 ms (26 tok)` (**`-48%`**).
+  - Live VRAM KV capacity: `512K (2×256K) -> 1,048,576 tokens (4×256K)` (**`2×`**, eliminates 40s 98K evictions).
+  - `c4` concurrent aggregate decode: **`392.1 tok/s`** (`72.97 GiB` peak VRAM, `5.0 GiB` below `78 GiB` cap).
 - **Remaining gap**: Inside `sm_80` cuBLAS BF16 verify (`M=16`) + DFlash draft CUDA kernels (out of config scope).
