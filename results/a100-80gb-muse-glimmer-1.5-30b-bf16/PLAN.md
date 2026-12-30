@@ -95,6 +95,17 @@ Driven by real `agent-bench` (`--max-samples 2`) telemetry (`winner_live.log`), 
 5. **Non-greedy (`t=0.7, top_p=0.95`) + Thinking + Tool Calling**: **PASS** (`finish_reason=tool_calls`, `get_weather({"city":"Osaka"})`, **`grammar_warns=0`**, peak VRAM **`74,725 MiB` = `72.97 GiB`**).
 6. **Greedy equivalence**: `head0_sha = c7780a22041f` bit-identical across pure BF16 (`spec=none`), baseline (`n=7`), and winner (`n=15`).
 
+## Production Multi-Turn Tool-Agent Concurrency Scaling (`c1` vs `c2` vs `c3`, Live `v2` Server)
+Measured end-to-end through the local gateway over live `omp` / `agent-bench` multi-turn coding/DB troubleshooting sessions (`effort=high`, OpenAI `tools` active, `2K–14K` staggered tool outputs per turn) on the exact same live v2 server (`-c 1048576 -np 4 -ctxcp 64`, `n_max=15`):
+
+| Active Agent Sessions | Turns (`n`) | Context Range | Per-Stream Decode (med / mean / peak) | Token-Weighted Decode | Median TTFT | Wall-Clock Aggregate (incl. prefill & tools) |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| **`c1` (`--max-samples 1`)** | 19 | `12.8K–123.3K` | **`98.2` / `110.2` / `280.7 tok/s`** | **`76.9 tok/s`** | **`3,426 ms`** *(884 ms @ 15.4K warm)* | `43.9 tok/s` |
+| **`c2` (`--max-samples 2`)** | 16 | `12.8K–61.2K` | `58.6` / `68.4` / `111.7 tok/s` | `58.4 tok/s` (`−24%`) | `5,324 ms` (`+55%`) | `52.2 tok/s` (`1.19×`) |
+| **`c3` (`--max-samples 3`)** | 98 | `12.7K–168.8K` | `39.6` / `49.9` / `306.8 tok/s` | `30.8 tok/s` (`−60%`) | `5,412 ms` (`+58%`) | `61.3 tok/s` (`1.40×`) |
+
+**Key operational takeaway:** Unlike synchronized short-prompt `c4` soaks (`392.1 tok/s` aggregate), real multi-turn tool agents inject staggered `2K–14K` tool outputs at `60K–168K` context, so at `c3` another slot is almost always running a multi-second chunked prefill that interrupts sibling DFlash decode (`−60%` per-stream decode for only `1.40×` wall-clock gain). Best practice: keep **`-c 1048576 -np 4 -ctxcp 64`** on the server (zero `c1` overhead, prevents 40s 98K evictions on session switch/subagents, sub-second warm TTFT) and run **1 active long-context stream** for interactive coding (`98–281 tok/s`, still `103.7 tok/s` at `123.3K`) or at most `c2` for batch jobs.
+
 ## STATUS (Plateau Reached — 38 Runs Logged)
 - **Final Winner (`v2`)**: `llama.cpp b13810` + `Muse-Glimmer-1.5-30B-BF16` + `mmproj-BF16` + `dflash-Q8_0 (n_max=15)` + **`-c 1048576 -np 4`** (`4 × 256K = 1,048,576` tokens live VRAM KV) + **`-ctxcp 64`** + `--cache-ram 65536 -b 2048 -ub 512`.
 - **Headline gains vs initial baseline (`n=7, -np 2`)**:
