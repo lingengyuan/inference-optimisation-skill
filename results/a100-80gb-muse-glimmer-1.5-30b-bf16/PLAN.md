@@ -1,0 +1,76 @@
+# Hill-Climb Plan & Ledger — NVIDIA A100-SXM4-80GB (`Muse-Glimmer-1.5-30B-BF16`)
+
+## Targets & Constraints
+- **Model**: Full unquantized **`Muse-Glimmer-1.5-30B-BF16.gguf`** (`55.726 GB`) — lossless target distribution only.
+- **Vision**: Keep **`mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`** (`3.853 GB`, `--image-max-tokens 4096`) enabled.
+- **Context**: `262144` (256K) per slot (`2 × 256K` = `524288` total with `-np 2`).
+- **Memory cap**: `< 79,872 MiB` (`78.0 GiB`) on `81,920 MiB` A100-80GB (`>= 2 GiB` headroom).
+- **Engine**: `llama.cpp b13810` (`commit 2bbde6cd1`, CUDA 12.8).
+- **Harness**: Fixed identical 6-prompt short decode panel (`temperature=0.0, top_k=1, seed=42, max_tokens=160`) + 48K cold prefill & 4-sample warm long-context decode (`temperature=0.0`); 2-call steady-state warmup from Lever 2 onward; greedy `head0_sha` bit-exact equivalence (`c7780a22041f`) verified on every run.
+
+## Experiment Log (26 runs in `ledger.jsonl`)
+
+### 2026-12-30 — Lever 1: Speculative Decoding Depth (`--spec-draft-n-max`) & Algorithm (`draft-dflash` vs `draft-dflash2` vs `none`)
+Base: `-c 524288 -np 2 --cache-ram 65536 -b 2048 -ub 512`, `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (`2.960 GB`).
+| Run | Config | short_dec med (mean) | short_acc | pf48 (tok/s) | long48_dec med | VRAM (MiB) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---|
+| L1_ctrl1 | `dflash n_max=7` (1-call warmup) | 76.9 (81.2) | 0.404 | 3088.7 | 79.9 | 67731 | control (cold ramp on first prompts; fixed in L2+) |
+| **L1_E1a** | **`dflash n_max=15`** | **94.4 (99.4)** | **0.234** | **3082.8** | **91.6** | **67731** | **ACCEPT** (beats both controls; native DFlash `block_size=16`) |
+| L1_E1b | `dflash n_max=23` | 94.5 (99.4) | 0.234 | 3085.6 | 91.2 | 67731 | **REJECT** (server log: clamped to `15`, exceeds trained `block_size=16`) |
+| L1_E1c | `dflash n_max=31` | 94.7 (99.6) | 0.234 | 3087.2 | 89.5 | 67731 | **REJECT** (clamped to `15`) |
+| L1_E1d | `draft-dflash2 n_max=15` | 94.4 (99.3) | 0.234 | 3086.2 | 94.2 | 67731 | equivalent (`draft-dflash` already selects `draft-dflash2`) |
+| L1_E1e | `--spec-type none` | 29.3 (29.3) | 0.000 | 3250.4 | 28.6 | 63991 | reference (`93.3%` of `31.4 tok/s` copy-BW ceiling; DFlash = **3.2×–3.4×** speedup) |
+| L1_ctrl2 | `dflash n_max=7` | 88.7 (87.9) | 0.404 | 3083.3 | 84.0 | 67731 | control |
+
+**Why `n_max=15` beats `n_max=7` on BF16 (opposite of INT4-Q4_K):** On full BF16 (`55.73 GB`), each target verify step costs `~33 ms` and remains bandwidth-bound up to Ampere's BF16 Tensor Core ridge point (`M ≈ 137`). Verifying `M=16` (`n_max=15`) costs virtually the same as `M=8` (`n_max=7`) while lifting emitted tokens/step from `3.83` to `4.51` (`+18%`).
+
+### 2026-12-30 — Lever 2: Lossless Draft Quantization (`Q4_K_M` / `Q8_0` / `BF16`), Depth `n=11`, GPU Sampling (`-bs`), `p_min`
+Added 2-call steady-state warmup. Control repeatability: **`0.1%`** (`94.3` vs `94.4 tok/s`, `pf48` `3094.5` vs `3094.3`).
+| Run | Change vs `Q8_0 n=15` | short_dec med (mean) | short_acc | pf48 (tok/s) | long48_dec med | VRAM (MiB) | Verdict |
+|---|---|---:|---:|---:|---:|---:|---|
+| L2_ctrl1 | `Q8_0, n=15` | 94.3 (99.3) | 0.234 | 3094.5 | 111.5 | 67731 | control |
+| L2_E2a | `Q4_K_M` draft (`1.884 GB`, lossless) | 93.8 (95.9) | 0.222 | 3087.6 | 101.0 | 66719 | **REJECT** (`-1.08 GB` draft read outweighed by lower acceptance `0.222`) |
+| L2_E2b | `BF16` draft (`5.558 GB`, lossless) | 90.6 (96.0) | 0.231 | 3095.8 | 98.0 | 69791 | **REJECT** (`+2.60 GB` draft read slows step without higher acceptance) |
+| L2_E2c | `n_max=11` | 89.7 (95.5) | 0.293 | 3096.3 | 85.9 | 67731 | **REJECT** (`-4.9%` short, `-23.0%` long) |
+| **L2_E2d** | **`-bs --spec-draft-backend-sampling`** | **95.1 (100.3)** | **0.234** | **3086.8** | **97.6** | **67737** | **ACCEPT** (beats both controls `+0.8%` med / `+1.0%` mean; re-verified in L3) |
+| L2_E2e | `--spec-draft-p-min 0.15` | 94.4 (99.3) | 0.234 | 3093.8 | 98.3 | 67731 | **REJECT** (0% gain) |
+| L2_ctrl2 | `Q8_0, n=15` | 94.4 (99.4) | 0.234 | 3094.3 | 95.0 | 67731 | control |
+
+### 2026-12-30 — Lever 3: Prefill `-b / -ub`, CUDA Env Knobs, `-bs` Replication (Fixed `DOC48` Prompt)
+Fixed `DOC48` prompt (eliminated timestamp perturbation). Control repeatability: **`0.2%–0.4%`** on BOTH short and 48K long context.
+| Run | Change vs `Q8_0 n=15, -b 2048 -ub 512` | short_dec med (mean) | pf48 (tok/s) | long48_dec med (min) | VRAM (MiB) | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| L3_ctrl1 | `-b 2048 -ub 512` | 94.0 (99.1) | 3096.2 | 88.9 (74.3) | 67731 | control |
+| L3_E3a | `-b 4096 -ub 1024` | 94.2 (99.1) | 3097.9 | 108.6* (70.7) | 68563 | **REJECT** (`+0.05%` pf48, `+832 MiB` VRAM; `*acc=0.296` from BF16 reduction-order drift) |
+| L3_E3b | `-b 4096 -ub 2048` | 93.9 (98.9) | 3070.1 | 117.0* (72.1) | 69695 | **REJECT** (`-0.84%` pf48, `-0.3%` short, `+1.96 GB` VRAM) |
+| **L3_E3c** | **`-bs --spec-draft-backend-sampling`** | **95.0 (100.2)** | **3085.0** | **89.4 (74.8)** | **67737** | **ACCEPT** (replicated! beats both controls on short `+0.85%`/`+1.0%` & long48 `+0.45%` at identical `acc=0.234/0.263`) |
+| L3_E3d | `GGML_CUDA_GRAPH_OPT=1` | 93.9 (98.8) | 2919.5 | 88.7 (74.2) | 67745 | **REJECT** (`-5.7%` pf48, `-0.3%` decode) |
+| L3_E3e | `GGML_CUDA_CACHE_OVERLAP=1` | 94.3 (99.3) | 3089.7 | 89.1 (74.5) | 67731 | **REJECT** (0% gain, inside noise) |
+| L3_E3f | `--no-mmap` | — | — | — | — | **REJECT** (removed in `b13810`, exit code 1) |
+| L3_ctrl2 | `-b 2048 -ub 512` | 94.4 (99.4) | 3095.5 | 89.1 (74.7) | 67731 | control |
+
+### 2026-12-30 — Lever 4: KV Pool (`--kv-unified`, `-np 1` ref) & Apples-to-Apples Baseline A/B
+Base: Winner (`Q8_0, n=15, -bs --spec-draft-backend-sampling, -c 524288 -np 2 --cache-ram 65536 -b 2048 -ub 512`). Control repeatability: **`0.1%–0.3%`**.
+| Run | Config | short_dec med (mean) | pf16 / pf48 (tok/s) | long48_dec med (min) | VRAM (MiB) | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| **L4_ctrl1** | **Winner (`n=15 + -bs`, `2×256K`)** | **94.8 (99.8)** | **3253.5 / 3074.2** | **89.2 (74.5)** | **67737** | **WINNER (control 1)** |
+| L4_E4a | `+ --kv-unified --kv-unified-per-slot 262144` | 94.5 (99.7) | — / 3072.9 | 87.6 (78.1) | 67955 | **REJECT** (`-0.3%` short, `-1.8%` long, `+218 MiB`) |
+| L4_E4b | `-c 262144 -np 1` (single-slot ref) | 95.0 (100.2) | — / 3084.9 | 89.0 (74.4) | 64259 | reference (`-np 2` has `0.2%` c1 penalty while giving 2×256K slots) |
+| L4_E4c | **Original Baseline (`n=7`, no `-bs`)** | **88.7 (87.9)** | **3271.6 / 3088.2** | **78.2 (73.4)** | **67731** | **apples-to-apples baseline** |
+| **L4_ctrl2** | **Winner (`n=15 + -bs`, `2×256K`)** | **94.9 (100.1)** | **— / 3082.9** | **89.5 (74.8)** | **67737** | **WINNER (control 2)** |
+
+## Qualification Gates on Live Winner (`llama.cpp b13810`, 5/5 PASS)
+1. **~45% Context (`115,225` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,628.5 tok/s`, `dec_tps=152.1 tok/s`, VRAM `67,793 MiB`, retrieved `ALPHA-7391, BRAVO-4826, CHARLIE-9054` verbatim).
+2. **~86% Context (`220,224` tokens) 3-needle retrieval**: **PASS** (`pf_tps=2,112.3 tok/s`, `dec_tps=137.3 tok/s`, VRAM `67,793 MiB`, retrieved `DELTA-6142, ECHO-8295, FOXTROT-3719` verbatim).
+3. **Concurrent `c2` soak (`temperature=0.7, top_p=0.95`, 2 parallel slots)**: **PASS** (`agg_dec_tps=103.8 tok/s` = `55.0 + 48.8 tok/s`, peak VRAM `67,797 MiB`).
+4. **BF16 Vision (`--mmproj`)**: **PASS** (solid green PNG -> `'Green'`, peak VRAM `67,811 MiB`).
+5. **Non-greedy (`temp=0.7, top_p=0.95`) + Thinking + Tool Calling**: **PASS** (`finish_reason=tool_calls`, `get_weather({"city":"Tokyo"})`, clean `reasoning_content`).
+6. **Greedy equivalence**: `head0_sha = c7780a22041f` bit-identical across pure BF16 (`spec=none`), baseline (`n=7`), and winner (`n=15 + -bs`).
+
+## STATUS (Plateau Reached)
+- **Before -> After (apples-to-apples warmed A/B)**:
+  - `c1` short decode median: **`88.7 -> 94.9 tok/s` (`+7.0%`)**, mean: **`87.9 -> 100.0 tok/s` (`+13.8%`)** (`74.5%` of `134.3 tok/s` copy-BW ceiling at `a=4.51`; `3.4×` faster than `spec=none` `29.3 tok/s`).
+  - `c1` 48K long decode median: **`78.2 -> 89.4 tok/s` (`+14.3%`)**.
+  - Cold prefill: **`3,253.5 tok/s`** (`16K`), **`3,082.9 tok/s`** (`48K`), **`2,628.5 tok/s`** (`115K`), **`2,112.3 tok/s`** (`220K`) — ~`81%` of measured `239.7 TFLOPS` BF16 GEMM peak.
+  - Concurrent `c2` aggregate decode: **`103.8 tok/s`** (`55.0 + 48.8 tok/s`).
+- **Remaining gap**: Inside `sm_80` cuBLAS BF16 verify (`M=16`) + DFlash draft CUDA kernels (out of config scope).

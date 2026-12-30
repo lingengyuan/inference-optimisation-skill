@@ -1,0 +1,50 @@
+{
+  "hardware": "NVIDIA A100-SXM4-80GB (81920 MiB HBM2e, 1747.6 GB/s measured copy BW, 239.7 TFLOPS BF16 GEMM)",
+  "host": "Google Colab High-RAM (12 vCPUs, 167 GiB RAM)",
+  "engine": "llama.cpp b13810 (commit 2bbde6cd1, CUDA 12.8)",
+  "model": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "target": "Muse-Glimmer-1.5-30B-BF16.gguf",
+    "mmproj": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+    "draft": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+  },
+  "args": [
+    "-ngl", "999",
+    "-ngld", "999",
+    "--spec-type", "draft-dflash",
+    "--spec-draft-n-max", "15",
+    "-bs",
+    "--spec-draft-backend-sampling",
+    "-fa", "on",
+    "-c", "524288",
+    "-np", "2",
+    "--cache-ram", "65536",
+    "-b", "2048",
+    "-ub", "512",
+    "--image-max-tokens", "4096",
+    "--jinja",
+    "--metrics"
+  ],
+  "env": {},
+  "measured": {
+    "vram_peak_mib": 67811,
+    "vram_cap_mib": 79872,
+    "boot_warm_s": 22.5,
+    "c1_short_dec_med_tps": 94.9,
+    "c1_short_dec_mean_tps": 100.0,
+    "c1_long48_dec_med_tps": 89.4,
+    "c2_agg_dec_tps": 103.8,
+    "pf16_tps": 3253.5,
+    "pf48_tps": 3082.9,
+    "pf115k_tps": 2628.5,
+    "pf220k_tps": 2112.3,
+    "greedy_head0_sha": "c7780a22041f"
+  },
+  "gates": {
+    "needle_116k": "PASS",
+    "needle_220k": "PASS",
+    "c2_soak": "PASS",
+    "vision_bf16": "PASS",
+    "thinking_and_tools_non_greedy": "PASS"
+  }
+}
